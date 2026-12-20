@@ -9,14 +9,15 @@ import (
 )
 
 type cliOptions struct {
-	inputPath  string
-	outputPath string
-	noIAT      bool
-	keepVMP    bool
-	stripVMP   bool
-	workers    int
-	verbose    bool
-	help       bool
+	inputPath    string
+	outputPath   string
+	noIAT        bool
+	emulate      bool
+	keepVMP      bool
+	stripVMP     bool
+	workers      int
+	verbose      bool
+	help         bool
 }
 
 func printUsage() {
@@ -27,6 +28,7 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("Options:")
 	fmt.Println("  -o, --output <path>   Output file path (default: <name>_unpacked<ext>)")
+	fmt.Println("  --emulate             Force Unicorn emulation (needed for ImportProtection on 2.x-3.10)")
 	fmt.Println("  --no-iat              Skip IAT reconstruction and OEP patching")
 	fmt.Println("  --keep-vmp            Keep VMProtect sections in output PE")
 	fmt.Println("  --strip-vmp           Strip VMProtect sections if safe")
@@ -48,6 +50,8 @@ func parseCLI(args []string) (cliOptions, error) {
 			opts.verbose = true
 		case a == "--no-iat":
 			opts.noIAT = true
+		case a == "--emulate":
+			opts.emulate = true
 		case a == "--keep-vmp":
 			opts.keepVMP = true
 		case a == "--strip-vmp":
@@ -157,7 +161,7 @@ func runPipeline(opts cliOptions) error {
 		printSectionSummary(pe, layout)
 	}
 
-	unp, err := unpackPE(pe, layout, vmp, opts.verbose)
+	unp, err := unpackPE(pe, layout, vmp, opts.emulate, opts.verbose)
 	if err != nil {
 		return fmt.Errorf("unpack failed: %w", err)
 	}
@@ -168,6 +172,9 @@ func runPipeline(opts cliOptions) error {
 		fmt.Printf("Unpack: %s -> OEP=0x%08X\n", unp.method, unp.oep)
 		if unp.emuNote != "" {
 			fmt.Printf("Note: CRT OEP fallback used after late emulation stop (%s)\n", unp.emuNote)
+		}
+		if strings.HasPrefix(unp.method, "static-") && layout.HasImportProt && !opts.noIAT {
+			fmt.Println("Note: unpacked statically; re-run with --emulate to resolve ImportProtection thunks")
 		}
 	}
 

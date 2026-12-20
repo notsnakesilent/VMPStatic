@@ -8,19 +8,16 @@ Unlike dynamic unpackers, this tool never runs the target binary natively on you
 ## Features
 
 - Static VMProtect detection across `.vmp*`, custom, and randomized section names
-- Static unpacking of legacy VMProtect 2.x–3.10 `PACKER_INFO` LZMA chunks (plain and `rol7`)
-- Unicorn-emulated unpacking and OEP recovery for VMProtect 3.12+ and custom packers (with static CRT OEP fallback)
+- Static unpacking of legacy VMProtect 2.x–3.10
+- Unicorn-emulated unpacking and OEP recovery for VMProtect 3.12+ (with static CRT OEP fallback)
 - Emulated IAT thunk resolution (`CALL`, `JMP`, and `MOV reg, [IAT]`) and static `.iatfix` PE reconstruction
 - Static relocation of TLS directories trapped inside VMP sections and `.vmp*` section stripping when CFG checks show no remaining references
-- Skips unpacking automatically on non-packed VMP binaries
-
 ## Limitations
 
 - Does not include de-virtualization or de-mutation
 - Emulated unpacking and thunk resolution only cover common Windows user-mode APIs and syscalls
 - VMP sections that still contain virtualized functions or essential PE directories are kept instead of stripped
 - Heavily customized or driver-dependent samples may still fail before reaching OEP
-
 
 ## Usage
 
@@ -31,6 +28,7 @@ vmpstatic.exe packed.exe unpacked.exe
 Optional flags:
 
 - `-o, --output <path>` - output path (default: `<name>_unpacked<ext>`)
+- `--emulate` - force Unicorn emulation even when static `PACKER_INFO` unpacking is available (useful for resolving `ImportProtection` thunks on VMP 2.x–3.10)
 - `--no-iat` - skip IAT reconstruction and OEP patching
 - `--keep-vmp` - keep VMProtect sections
 - `--strip-vmp` - strip VMP sections if CFG and directories are clean (ignores unresolved thunk count)

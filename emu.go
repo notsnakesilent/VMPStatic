@@ -111,6 +111,8 @@ type WinLoader struct {
 	kuserBase    uint64
 	rawFileBase  uint64
 	rawFileSize  uint64
+	cleanImgBase uint64
+	cleanImgSize uint64
 	gdtBase      uint64
 
 	dllAreaBase uint64
@@ -143,9 +145,11 @@ type WinLoader struct {
 	reachedOEP bool
 	stopNow    bool
 	resumePC   uint64
-	abortErr   error
-	stepsDone  uint64
-	verbose    bool
+	abortErr    error
+	stepsDone   uint64
+	verbose     bool
+	recentCalls [64]string
+	recentIdx   int
 }
 
 type secBound struct {
@@ -276,6 +280,7 @@ func (w *WinLoader) setupMemoryAndState() error {
 		w.heapBase = 0x00000000_50000000
 		w.tebBase = 0x00000000_60000000
 		w.rawFileBase = 0x00000000_30000000
+		w.cleanImgBase = 0x00000000_40000000
 		w.kuserBase = 0x00000000_7FFE0000
 		w.dllAreaBase = 0x00007FF0_00000000
 		w.nextDLLBase = w.dllAreaBase
@@ -294,10 +299,14 @@ func (w *WinLoader) setupMemoryAndState() error {
 		if w.overlapsImage(w.rawFileBase, alignPageUp(uint64(len(pe.data))+0x1000)) {
 			w.rawFileBase = 0x00000100_30000000
 		}
+		if w.overlapsImage(w.cleanImgBase, alignPageUp(uint64(len(pe.mem))+0x1000)) {
+			w.cleanImgBase = 0x00000100_40000000
+		}
 	} else {
 		w.stackBase = 0x10000000
 		w.heapBase = 0x20000000
 		w.rawFileBase = 0x30000000
+		w.cleanImgBase = 0x40000000
 		w.tebBase = 0x60000000
 		w.gdtBase = 0x61000000
 		w.kuserBase = 0x7FFE0000
@@ -354,7 +363,7 @@ func (w *WinLoader) setupMemoryAndState() error {
 		}
 	}
 
-	// Untouched file view for VMP self-check / CRC routines.
+	// Untouched file view for VMP self-check / CRC routines (both raw disk and SEC_IMAGE views).
 	w.rawFileSize = uint64(len(pe.data))
 	rawMapSz := alignPageUp(w.rawFileSize)
 	if rawMapSz == 0 {
@@ -365,6 +374,16 @@ func (w *WinLoader) setupMemoryAndState() error {
 	}
 	if len(pe.data) > 0 {
 		w.uc.MemWrite(w.rawFileBase, pe.data)
+	}
+	w.cleanImgSize = uint64(len(pe.mem))
+	cleanMapSz := alignPageUp(w.cleanImgSize)
+	if cleanMapSz == 0 {
+		cleanMapSz = 0x1000
+	}
+	if !w.overlapsImage(w.cleanImgBase, cleanMapSz) {
+		if err := w.uc.MemMapProt(w.cleanImgBase, cleanMapSz, unicorn.PROT_READ); err == nil && len(pe.mem) > 0 {
+			w.uc.MemWrite(w.cleanImgBase, pe.mem)
+		}
 	}
 
 	if err := w.uc.MemMapProt(w.tebBase, 0x40000, unicorn.PROT_READ|unicorn.PROT_WRITE); err != nil {
@@ -499,32 +518,13 @@ func (w *WinLoader) ensureModule(name string, extraNames []string) (*synthModule
 
 	db := loadSysExportsDB()
 	var baseList []sysExportEntry
-	if low == "ntdll.dll" && w.is64 {
-		// Keep ntdll's export table focused so VMP's inline Zw* walk stays fast,
-		// while preserving all non-Zw exports (except HookManager inline-hook traps on x64).
-		skipX64 := map[string]bool{
-			"NtProtectVirtualMemory":     true,
-			"LdrAccessResource":          true,
-			"LdrFindResourceDirectory_U": true,
-			"LdrFindResourceEx_U":        true,
-			"LdrFindResource_U":          true,
-		}
-		for _, e := range db["ntdll.dll"] {
-			if strings.HasPrefix(e.name, "Zw") || skipX64[e.name] {
-				continue
-			}
-			baseList = append(baseList, e)
-		}
-		for _, zw := range coreZwList {
-			baseList = append(baseList, sysExportEntry{name: zw})
-		}
-	} else if low == "ntdll.dll" {
+	if low == "ntdll.dll" {
 		for _, e := range db["ntdll.dll"] {
 			if !strings.HasPrefix(e.name, "Zw") {
 				baseList = append(baseList, e)
 			}
 		}
-		for _, extra := range []string{"LdrAccessResource", "LdrFindResourceDirectory_U", "LdrFindResourceEx_U", "LdrFindResource_U"} {
+		for _, extra := range []string{"NtProtectVirtualMemory", "LdrAccessResource", "LdrFindResourceDirectory_U", "LdrFindResourceEx_U", "LdrFindResource_U"} {
 			baseList = append(baseList, sysExportEntry{name: extra})
 		}
 		for _, zw := range coreZwList {
@@ -532,6 +532,13 @@ func (w *WinLoader) ensureModule(name string, extraNames []string) (*synthModule
 		}
 	} else {
 		baseList = db[low]
+		if strings.HasPrefix(low, "api-ms-win-crt-") {
+			baseList = append(append([]sysExportEntry(nil), baseList...), db["ucrtbase.dll"]...)
+		} else if len(baseList) == 0 && strings.HasPrefix(low, "api-ms-win-core-") {
+			baseList = append(append([]sysExportEntry(nil), db["kernelbase.dll"]...), db["kernel32.dll"]...)
+		} else if len(baseList) == 0 && strings.HasPrefix(low, "api-ms-win-security-") {
+			baseList = db["advapi32.dll"]
+		}
 	}
 
 	byName := make(map[string]uint16, len(baseList)+len(extraNames)+16)
@@ -578,6 +585,14 @@ func (w *WinLoader) ensureModule(name string, extraNames []string) (*synthModule
 	}
 	sorted := make([]namedExp, 0, len(byName))
 	maxOrd := uint16(0)
+	if nextFallbackOrd > 1 {
+		maxOrd = nextFallbackOrd - 1
+	}
+	for _, imp := range w.pe.imports {
+		if imp.ByOrdinal && canonicalDLLName(imp.LibraryName) == low && imp.Ordinal > maxOrd {
+			maxOrd = imp.Ordinal
+		}
+	}
 	for name, ord := range byName {
 		sorted = append(sorted, namedExp{name: name, ord: ord})
 		if ord > maxOrd {
@@ -614,6 +629,9 @@ func (w *WinLoader) ensureModule(name string, extraNames []string) (*synthModule
 	numFuncs := int(maxOrd)
 	if low != "ntdll.dll" && numFuncs < 1024 {
 		numFuncs = 1024
+	}
+	if strings.HasPrefix(low, "mfc") && numFuncs < 8192 {
+		numFuncs = 8192
 	}
 	if numFuncs < len(sorted) {
 		numFuncs = len(sorted)
@@ -969,27 +987,6 @@ func (w *WinLoader) appendLDREntry(modBase, modSize uint64, baseName string) {
 }
 
 func (w *WinLoader) setupHooks() error {
-	if _, err := w.uc.HookAdd(unicorn.HOOK_MEM_WRITE, func(u unicorn.Unicorn, typ int, addr uint64, size int, value int64) {
-		if addr < w.pe.imageBase || addr >= w.imgEnd {
-			return
-		}
-		rva := uint32(addr - w.pe.imageBase)
-		if sidx := w.secAtRVA(rva); sidx >= 0 {
-			w.unpackedSecs[sidx] = true
-		}
-		if uint64(size) == w.ptrSz {
-			val := uint64(value)
-			if !w.is64 {
-				val = uint64(uint32(val))
-			}
-			if val >= 0x10000 {
-				w.writtenSlots[rva] = val
-			}
-		}
-	}, w.pe.imageBase, w.imgEnd-1); err != nil {
-		return err
-	}
-
 	stubLo := w.dllAreaBase
 	stubHi := ^uint64(0)
 	if !w.is64 {
@@ -1064,6 +1061,12 @@ func (w *WinLoader) setupHooks() error {
 			u.Stop()
 		}, 1, 0, unicorn.X86_INS_SYSENTER)
 	}
+
+	// Spoof bare-metal Intel CPUID so VMP's Anti-VM doesn't see QEMU's hypervisor bit / TCG signature.
+	w.uc.HookAdd(unicorn.HOOK_INSN, func(u unicorn.Unicorn) bool {
+		w.handleCPUID()
+		return true
+	}, 1, 0, unicorn.X86_INS_CPUID)
 
 	w.uc.HookAdd(unicorn.HOOK_INTR, func(u unicorn.Unicorn, intno uint32) {
 		if !w.is64 && intno == 0x2E {
@@ -1181,7 +1184,11 @@ func (w *WinLoader) runToOEP(maxSteps uint64) error {
 	w.stopNow = false
 	w.abortErr = nil
 
-	const chunk = uint64(10_000_000)
+	// Snapshot initial PE memory so we can diff unpacked sections without HOOK_MEM_WRITE overhead.
+	origMem := make([]byte, len(w.pe.mem))
+	copy(origMem, w.pe.mem)
+
+	const chunk = uint64(25_000_000)
 	for w.stepsDone < maxSteps && !w.stopNow {
 		left := maxSteps - w.stepsDone
 		if left > chunk {
@@ -1190,7 +1197,12 @@ func (w *WinLoader) runToOEP(maxSteps uint64) error {
 		cur := w.resumePC
 		w.resumePC = 0
 		err := w.uc.StartWithOptions(cur, 0, &unicorn.UcOptions{Count: left})
-		w.stepsDone += left
+		if w.resumePC != 0 {
+			// Stopped early on an API stub or SEH return, not because the chunk expired.
+			w.stepsDone += 10_000
+		} else {
+			w.stepsDone += left
+		}
 
 		if w.stopNow {
 			break
@@ -1204,9 +1216,8 @@ func (w *WinLoader) runToOEP(maxSteps uint64) error {
 				w.restoreSEHContext32()
 				continue
 			}
-			if len(w.unpackedSecs) > 0 {
-				_ = w.uc.MemReadInto(w.pe.mem, w.pe.imageBase)
-			}
+			_ = w.uc.MemReadInto(w.pe.mem, w.pe.imageBase)
+			w.collectPostEmulationWrites(origMem)
 			return fmt.Errorf("unicorn error at 0x%x: %w", w.resumePC, err)
 		}
 	}
@@ -1215,6 +1226,7 @@ func (w *WinLoader) runToOEP(maxSteps uint64) error {
 	if err := w.uc.MemReadInto(w.pe.mem, w.pe.imageBase); err != nil {
 		return fmt.Errorf("read back PE image: %w", err)
 	}
+	w.collectPostEmulationWrites(origMem)
 
 	if w.abortErr != nil {
 		return w.abortErr
@@ -1223,6 +1235,37 @@ func (w *WinLoader) runToOEP(maxSteps uint64) error {
 		return fmt.Errorf("did not reach OEP within step budget (RIP=0x%x)", w.readPC())
 	}
 	return nil
+}
+
+func (w *WinLoader) collectPostEmulationWrites(origMem []byte) {
+	for i, b := range w.secBounds {
+		start := b.start
+		end := b.end
+		if int(end) > len(w.pe.mem) {
+			end = uint32(len(w.pe.mem))
+		}
+		if start >= end {
+			continue
+		}
+		if !bytes.Equal(origMem[start:end], w.pe.mem[start:end]) {
+			w.unpackedSecs[i] = true
+		}
+		if w.vmpSecs[i] {
+			continue
+		}
+		step := uint32(w.ptrSz)
+		for rva := start; rva+step <= end; rva += step {
+			var val uint64
+			if w.is64 {
+				val = binary.LittleEndian.Uint64(w.pe.mem[rva:])
+			} else {
+				val = uint64(binary.LittleEndian.Uint32(w.pe.mem[rva:]))
+			}
+			if _, ok := w.stubToAPI[val]; ok {
+				w.writtenSlots[rva] = val
+			}
+		}
+	}
 }
 
 func (w *WinLoader) secAtRVA(rva uint32) int {
@@ -1505,6 +1548,10 @@ func (w *WinLoader) handleAPICall(api ResolvedAPI) {
 		} else {
 			ret = w.dispatchWin64(api.Name, a0, a1, a2, a3)
 		}
+		if w.verbose {
+			w.recentCalls[w.recentIdx&63] = fmt.Sprintf("api %s!%s(0x%x,0x%x,0x%x,0x%x)->0x%x", api.DLL, api.Name, a0, a1, a2, a3, ret)
+			w.recentIdx++
+		}
 		w.uc.RegWrite(unicorn.X86_REG_RAX, ret)
 		w.writeSP(sp + 8)
 		w.resumePC = retAddr
@@ -1531,6 +1578,64 @@ func (w *WinLoader) handleAPICall(api ResolvedAPI) {
 	w.resumePC = retAddr
 }
 
+func (w *WinLoader) handleCPUID() {
+	var leaf, subleaf uint64
+	if w.is64 {
+		leaf, _ = w.uc.RegRead(unicorn.X86_REG_RAX)
+		subleaf, _ = w.uc.RegRead(unicorn.X86_REG_RCX)
+	} else {
+		leaf, _ = w.uc.RegRead(unicorn.X86_REG_EAX)
+		subleaf, _ = w.uc.RegRead(unicorn.X86_REG_ECX)
+	}
+	var eax, ebx, ecx, edx uint32
+	switch uint32(leaf) {
+	case 0:
+		// GenuineIntel, max basic leaf 0x0D
+		eax = 0x0000000D
+		ebx = 0x756E6547 // "Genu"
+		edx = 0x49656E69 // "ineI"
+		ecx = 0x6C65746E // "ntel"
+	case 1:
+		eax = 0x000906E9
+		ebx = 0x00100800
+		ecx = 0x7FFAFBBF // bit 31 (hypervisor present) = 0
+		edx = 0xBFEBFBFF
+	case 7:
+		if uint32(subleaf) == 0 {
+			eax = 0
+			ebx = 0x029C67AF
+			ecx = 0
+			edx = 0
+		}
+	case 0x80000000:
+		eax = 0x80000008
+	case 0x80000001:
+		ecx = 0x00000121
+		edx = 0x2C100800
+	case 0x80000002:
+		eax, ebx, ecx, edx = 0x65746E49, 0x2952286C, 0x726F4320, 0x4D542865
+	case 0x80000003:
+		eax, ebx, ecx, edx = 0x37692029, 0x3737372D, 0x43203030, 0x40205550
+	case 0x80000004:
+		eax, ebx, ecx, edx = 0x362E3320, 0x7A484730, 0x00000000, 0x00000000
+	case 0x80000008:
+		eax = 0x00003027
+	default:
+		// Leave hypervisor leaves (0x40000000+) zeroed.
+	}
+	if w.is64 {
+		w.uc.RegWrite(unicorn.X86_REG_RAX, uint64(eax))
+		w.uc.RegWrite(unicorn.X86_REG_RBX, uint64(ebx))
+		w.uc.RegWrite(unicorn.X86_REG_RCX, uint64(ecx))
+		w.uc.RegWrite(unicorn.X86_REG_RDX, uint64(edx))
+	} else {
+		w.uc.RegWrite(unicorn.X86_REG_EAX, uint64(eax))
+		w.uc.RegWrite(unicorn.X86_REG_EBX, uint64(ebx))
+		w.uc.RegWrite(unicorn.X86_REG_ECX, uint64(ecx))
+		w.uc.RegWrite(unicorn.X86_REG_EDX, uint64(edx))
+	}
+}
+
 func (w *WinLoader) handleSyscall64() {
 	rax, _ := w.uc.RegRead(unicorn.X86_REG_RAX)
 	r10, _ := w.uc.RegRead(unicorn.X86_REG_R10)
@@ -1546,6 +1651,10 @@ func (w *WinLoader) handleSyscall64() {
 		fname = name
 	}
 	rv := w.dispatchNt64(fname, r10, rdx, r8, r9, true)
+	if w.verbose {
+		w.recentCalls[w.recentIdx&63] = fmt.Sprintf("sys ssn=0x%x %s(0x%x,0x%x,0x%x,0x%x)->0x%x", ssn, fname, r10, rdx, r8, r9, rv)
+		w.recentIdx++
+	}
 	w.uc.RegWrite(unicorn.X86_REG_RAX, rv)
 }
 
@@ -1675,18 +1784,18 @@ func isAntiVMModuleName(name string) bool {
 }
 
 func (w *WinLoader) stackArg64(idx int, isSyscall bool) uint64 {
+	// On Windows x64, both normal calls and syscall stubs are entered via CALL,
+	// so [RSP] holds the return address and stack args start at RSP + 0x28 (idx=4).
 	sp := w.readSP()
-	off := uint64(idx) * 8
-	if !isSyscall {
-		off += 8 // retaddr sits at [RSP] for normal calls
-	}
-	return w.readU64(sp + off)
+	return w.readU64(sp + uint64(idx)*8 + 8)
 }
 
 func (w *WinLoader) dispatchWin64(fname string, a0, a1, a2, a3 uint64) uint64 {
 	switch fname {
-	case "GetProcessHeap":
+	case "GetProcessHeap", "HeapCreate":
 		return w.heapBase
+	case "HeapDestroy":
+		return 1
 	case "GetLastError":
 		return uint64(w.lastErr)
 	case "SetLastError":
@@ -1951,7 +2060,17 @@ func (w *WinLoader) dispatchWin64(fname string, a0, a1, a2, a3 uint64) uint64 {
 	case "TerminateProcess":
 		return 0
 	case "ExitProcess":
-		w.abortErr = fmt.Errorf("loader called ExitProcess(%d)", uint32(a0))
+		if w.verbose {
+			fmt.Println("  [recent calls before ExitProcess]")
+			start := 0
+			if w.recentIdx > 64 {
+				start = w.recentIdx - 64
+			}
+			for i := start; i < w.recentIdx; i++ {
+				fmt.Println("   ", w.recentCalls[i&63])
+			}
+		}
+		w.abortErr = fmt.Errorf("loader called ExitProcess(0x%X)", uint32(a0))
 		w.stopNow = true
 		return 0
 	case "MessageBoxA":
@@ -1997,10 +2116,23 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 		}
 		return 0
 	case "ZwCreateSection":
+		allocAttr := w.stackArg64(5, isSyscall)
 		fileH := w.stackArg64(6, isSyscall)
+		if isSyscall && allocAttr != 0x01000000 && allocAttr != 0x08000000 {
+			// VMP often invokes syscall inside a CALL wrapper where [RSP] is retaddr.
+			altAlloc := w.stackArg64(5, false)
+			altFile := w.stackArg64(6, false)
+			if _, okAlt := w.handles[altFile]; okAlt || altAlloc == 0x01000000 || altAlloc == 0x08000000 {
+				allocAttr = altAlloc
+				fileH = altFile
+			}
+		}
 		kind, ok := w.handles[fileH]
 		if !ok {
 			kind = "exe"
+		}
+		if kind == "exe" && (allocAttr&0x01000000) != 0 {
+			kind = "exe_image"
 		}
 		secH := w.nextHandle
 		w.nextHandle++
@@ -2015,11 +2147,15 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 			kind = "ntdll"
 		}
 		var base, vsz uint64
-		if kind == "ntdll" {
+		switch kind {
+		case "ntdll":
 			ntd := w.modules["ntdll.dll"]
 			base = ntd.base
 			vsz = ntd.size
-		} else {
+		case "exe_image":
+			base = w.cleanImgBase
+			vsz = w.cleanImgSize
+		default:
 			base = w.rawFileBase
 			vsz = w.rawFileSize
 		}
@@ -2031,6 +2167,17 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 			w.writeU64(viewSzPtr, vsz)
 		}
 		return 0
+	case "ZwRaiseHardError":
+		if w.verbose && a3 != 0 {
+			for i := uint64(0); i < 3; i++ {
+				if p := w.readU64(a3 + i*8); p != 0 {
+					if s := w.readUnicodeString(p); s != "" {
+						fmt.Printf("  [harderror %d] %q\n", i, s)
+					}
+				}
+			}
+		}
+		return 0
 	case "ZwClose":
 		if _, ok := w.handles[a0]; ok {
 			delete(w.handles, a0)
@@ -2038,8 +2185,11 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 		}
 		return 0xC0000008
 	case "ZwAllocateVirtualMemory":
-		reqPtr := w.stackArg64(3, isSyscall)
-		reqSize := w.readU64(reqPtr)
+		reqPtr := a3
+		var reqSize uint64
+		if reqPtr != 0 {
+			reqSize = w.readU64(reqPtr)
+		}
 		var reqBase uint64
 		if a1 != 0 {
 			reqBase = w.readU64(a1)
@@ -2155,6 +2305,26 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 	case "ZwQuerySystemInformation":
 		pRet := a3
 		switch uint32(a0) {
+		case 0: // SystemBasicInformation (64 bytes on x64)
+			const need = 0x40
+			if pRet != 0 {
+				w.writeU32(pRet, need)
+			}
+			if a1 == 0 || a2 < need {
+				return 0xC0000004
+			}
+			buf := make([]byte, need)
+			binary.LittleEndian.PutUint32(buf[0x08:], 0x1000)       // PageSize
+			binary.LittleEndian.PutUint32(buf[0x0C:], 0x100000)     // NumberOfPhysicalPages (4 GB)
+			binary.LittleEndian.PutUint32(buf[0x10:], 1)            // LowestPhysicalPageNumber
+			binary.LittleEndian.PutUint32(buf[0x14:], 0x100000)     // HighestPhysicalPageNumber
+			binary.LittleEndian.PutUint32(buf[0x18:], 0x10000)      // AllocationGranularity
+			binary.LittleEndian.PutUint64(buf[0x20:], 0x10000)      // MinimumUserModeAddress
+			binary.LittleEndian.PutUint64(buf[0x28:], 0x7FFFFFFEFFFF) // MaximumUserModeAddress
+			binary.LittleEndian.PutUint64(buf[0x30:], 0x0F)         // ActiveProcessorsAffinityMask
+			buf[0x38] = 4                                           // NumberOfProcessors
+			w.uc.MemWrite(a1, buf)
+			return 0
 		case 0x23: // SystemKernelDebuggerInformation
 			if a1 != 0 && a2 >= 2 {
 				w.writeU8(a1, 0)
@@ -2201,8 +2371,10 @@ func (w *WinLoader) dispatchNt64(fname string, a0, a1, a2, a3 uint64, isSyscall 
 
 func (w *WinLoader) dispatchWin32(fname string, args []uint32) uint32 {
 	switch fname {
-	case "GetProcessHeap":
+	case "GetProcessHeap", "HeapCreate":
 		return uint32(w.heapBase)
+	case "HeapDestroy":
+		return 1
 	case "GetLastError":
 		return w.lastErr
 	case "SetLastError":
@@ -2534,6 +2706,17 @@ func (w *WinLoader) dispatchNt32(fname string, args []uint32) uint32 {
 		}
 		if args[6] != 0 {
 			w.writeU32(uint64(args[6]), uint32(vsz))
+		}
+		return 0
+	case "ZwRaiseHardError":
+		if w.verbose && args[3] != 0 {
+			for i := uint64(0); i < 3; i++ {
+				if p := w.readU32(uint64(args[3]) + i*4); p != 0 {
+					if s := w.readUnicodeString(uint64(p)); s != "" {
+						fmt.Printf("  [harderror %d] %q\n", i, s)
+					}
+				}
+			}
 		}
 		return 0
 	case "ZwClose":

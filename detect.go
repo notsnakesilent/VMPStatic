@@ -435,7 +435,7 @@ func guessVersionHint(pe *PEFile, layout SectionLayout) string {
 		}
 		if (hasStubBefore || (layout.VMPCodeIdx >= 0 && layout.VMPCodeIdx != layout.VMPLoaderIdx)) &&
 			loader.SizeOfRawData >= 0x200000 {
-			return "3.12+"
+			return "3.10+"
 		}
 	}
 	if b, ok := pe.readMemBytes(pe.entryPointRVA, 8); ok && len(b) >= 6 {
@@ -526,6 +526,69 @@ func versionNeedsLayoutRefine(v string) bool {
 	}
 }
 
+func detectVMPVersionByImports(pe *PEFile) (string, string) {
+	impRVA := pe.dataDirectories[dirImport].VirtualAddress
+	if impRVA == 0 {
+		return "", ""
+	}
+	ptrSz := uint32(pe.ptrSize())
+	for d := uint32(0); d < 512; d++ {
+		off := impRVA + d*20
+		if uint64(off)+20 > uint64(len(pe.mem)) {
+			break
+		}
+		oft, _ := pe.readU32RVA(off)
+		nameRVA, _ := pe.readU32RVA(off + 12)
+		ft, _ := pe.readU32RVA(off + 16)
+		if oft == 0 && nameRVA == 0 && ft == 0 {
+			break
+		}
+		dll, ok := pe.readCStringRVA(nameRVA, 128)
+		if !ok || !strings.EqualFold(dll, "kernel32.dll") {
+			continue
+		}
+		thunkRVA := oft
+		if thunkRVA == 0 {
+			thunkRVA = ft
+		}
+		var names []string
+		for i := uint32(0); i < 32; i++ {
+			var v uint64
+			var rok bool
+			if pe.is64 {
+				v, rok = pe.readU64RVA(thunkRVA + i*ptrSz)
+				if !rok || v == 0 {
+					break
+				}
+				if (v & 0x8000000000000000) != 0 {
+					continue
+				}
+			} else {
+				var v32 uint32
+				v32, rok = pe.readU32RVA(thunkRVA + i*ptrSz)
+				if !rok || v32 == 0 {
+					break
+				}
+				if (v32 & 0x80000000) != 0 {
+					continue
+				}
+				v = uint64(v32)
+			}
+			if fn, okName := pe.readCStringRVA(uint32(v)+2, 128); okName {
+				names = append(names, fn)
+			}
+		}
+		sig := strings.Join(names, ",")
+		switch sig {
+		case "LoadLibraryA,VirtualProtect,GetModuleFileNameA,ExitProcess":
+			return "1.70", "Max protection"
+		case "LoadLibraryA,GetProcAddress,VirtualProtect,GetModuleFileNameA,ExitProcess":
+			return "1.70", ""
+		}
+	}
+	return "", ""
+}
+
 func detectByVMPSections(pe *PEFile) VMPResult {
 	result := VMPResult{}
 	nSections := len(pe.sections)
@@ -579,6 +642,12 @@ func detectByVMPSections(pe *PEFile) VMPResult {
 		}
 		if strings.HasSuffix(vmpSectionName, "0") {
 			result.Options = "Min protection"
+		}
+		if ver, opt := detectVMPVersionByImports(pe); ver != "" {
+			result.Version = ver
+			if opt != "" {
+				result.Options = opt
+			}
 		}
 	}
 	return result
